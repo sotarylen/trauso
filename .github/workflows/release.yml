@@ -14,6 +14,11 @@ jobs:
         include:
           - platform: 'windows-latest'
             args: ''
+          # macOS builds an Apple-Silicon (.app/.dmg) bundle. The bundled aria2
+          # in aria2/macos/arm64/ is arm64-only, so this must run on an arm64
+          # runner (macos-14 or newer).
+          - platform: 'macos-latest'
+            args: '--target aarch64-apple-darwin'
 
     runs-on: ${{ matrix.platform }}
     steps:

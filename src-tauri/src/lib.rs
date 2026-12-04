@@ -3,6 +3,7 @@ mod settings;
 mod terabox;
 
 use aria2::{Aria2Client, Aria2Options, DownloadInfo};
+use tauri::Manager;
 use settings::types::AppSettings;
 use terabox::{DownloadLink, DownloadParams, TeraboxApi, TeraboxInfo};
 use std::sync::LazyLock;
@@ -20,10 +21,9 @@ static ARIA2_CLIENT: LazyLock<Mutex<Aria2Client>> = LazyLock::new(|| {
 
 fn get_settings(handle: &tauri::AppHandle) -> AppSettings {
     let store = handle.store("settings").unwrap();
-    let result = store.get("app_settings");
-    match result {
-        Ok(Some(value)) => serde_json::from_value(value).unwrap_or(AppSettings::default()),
-        _ => AppSettings::default(),
+    match store.get("app_settings") {
+        Some(value) => serde_json::from_value(value.clone()).unwrap_or(AppSettings::default()),
+        None => AppSettings::default(),
     }
 }
 
@@ -68,16 +68,31 @@ async fn is_aria2_running() -> bool {
     client.is_running().await
 }
 
+/// Resolves the effective download directory.
+///
+/// An empty / missing value would otherwise make aria2 write relative to the
+/// process working directory, which is `/` for a `.app` launched from Finder —
+/// so fall back to the user's Downloads folder.
+fn resolve_download_dir(dir: Option<String>) -> String {
+    match dir.map(|d| d.trim().to_string()) {
+        Some(d) if !d.is_empty() => d,
+        _ => dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string()),
+    }
+}
+
 #[tauri::command]
 async fn add_download(url: String, dir: Option<String>, filename: Option<String>) -> Result<String, String> {
     let client = ARIA2_CLIENT.lock().await;
-    
+
     let options = Aria2Options {
-        dir,
+        dir: Some(resolve_download_dir(dir)),
         out: filename,
         ..Default::default()
     };
-    
+
     client.add_uri(&url, Some(options)).await
 }
 
@@ -176,7 +191,48 @@ async fn save_app_settings(handle: tauri::AppHandle, settings: AppSettings) -> R
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Locates the directory that contains the bundled `aria2c` binary and tells the
+/// aria2 client about it.
+///
+/// - Bundled builds: the resource directory of the app (`Contents/Resources` on
+///   macOS, next to the executable on Windows/Linux).
+/// - Dev builds: falls back to the `aria2/` checked out in the repo, preferring
+///   the macOS bundle when present.
+fn resolve_aria2_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    let exe = aria2::aria2_exe_name();
+
+    if let Ok(resources) = app.path().resource_dir() {
+        // The binary sits directly in the resource dir, but also tolerate the
+        // `aria2/` sub-folder used by some packaging layouts.
+        for candidate in [resources.clone(), resources.join("aria2")] {
+            if candidate.join(exe).is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // Development: walk up from the current directory looking for a bundled
+    // macOS aria2, then for a repo-level aria2 folder.
+    let mut dir = std::env::current_dir().ok()?;
+    for _ in 0..5 {
+        let macos = dir.join("aria2").join("macos").join("arm64");
+        if macos.join(exe).is_file() {
+            return Some(macos);
+        }
+        if dir.join("aria2").join(exe).is_file() {
+            return Some(dir.join("aria2"));
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+
+    None
+}
+
 pub fn run() {
+    env_logger::init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -184,6 +240,15 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            if let Some(dir) = resolve_aria2_dir(app.handle()) {
+                log::info!("Using bundled aria2c from {}", dir.display());
+                aria2::set_aria2_bin_dir(dir);
+            } else {
+                log::warn!("No bundled aria2c found; falling back to PATH lookup");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_terabox_info,
             get_download_link,

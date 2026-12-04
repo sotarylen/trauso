@@ -2,11 +2,40 @@ use crate::aria2::types::*;
 use reqwest::Client;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const DEFAULT_RPC_URL: &str = "http://localhost:6800/jsonrpc";
 const ARIA2_START_UP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Directory holding the bundled `aria2c` binary (and, on macOS, the dylibs it
+/// links against). Resolved during Tauri setup; consulted first by
+/// [`Aria2Client::get_aria2_path`].
+static ARIA2_BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// File name of the aria2 executable on the current platform.
+pub fn aria2_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") { "aria2c.exe" } else { "aria2c" }
+}
+
+/// Registers the directory holding the bundled `aria2c`, ensuring the binary is
+/// executable (bundle copies can drop the exec bit).
+pub fn set_aria2_bin_dir(dir: PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(aria2_exe_name());
+        if let Ok(meta) = std::fs::metadata(&bin) {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 {
+                let mut perms = meta.permissions();
+                perms.set_mode(mode | 0o755);
+                let _ = std::fs::set_permissions(&bin, perms);
+            }
+        }
+    }
+    let _ = ARIA2_BIN_DIR.set(dir);
+}
 
 pub struct Aria2Client {
     client: Client,
@@ -50,11 +79,23 @@ impl Aria2Client {
     }
 
     fn get_aria2_path() -> Option<PathBuf> {
+        // 1. The binary that ships inside the app bundle / resource dir. This is
+        //    resolved at startup and is the path that works after installation.
+        if let Some(dir) = ARIA2_BIN_DIR.get() {
+            let bundled = dir.join(aria2_exe_name());
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+
+        // 2. Repo-relative layouts (dev runs, portable / PyInstaller builds).
+        let exe = aria2_exe_name();
         let possible_paths = [
-            PathBuf::from("aria2/aria2c.exe"),
-            PathBuf::from("../aria2/aria2c.exe"),
-            PathBuf::from("../../aria2/aria2c.exe"),
-            PathBuf::from("_internal/aria2/aria2c.exe"),
+            PathBuf::from(format!("aria2/{exe}")),
+            PathBuf::from(format!("../aria2/{exe}")),
+            PathBuf::from(format!("../../aria2/{exe}")),
+            PathBuf::from(format!("_internal/aria2/{exe}")),
+            PathBuf::from(format!("aria2/macos/arm64/{exe}")),
         ];
 
         for path in &possible_paths {
@@ -63,9 +104,10 @@ impl Aria2Client {
             }
         }
 
-        if let Ok(output) = Command::new("aria2c").arg("--version").output() {
+        // 3. Last resort: an aria2c installed on the system PATH.
+        if let Ok(output) = Command::new(exe).arg("--version").output() {
             if output.status.success() {
-                return Some(PathBuf::from("aria2c"));
+                return Some(PathBuf::from(exe));
             }
         }
 

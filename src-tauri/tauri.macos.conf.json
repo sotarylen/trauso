@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "../aria2/macos/arm64/": "aria2/"
+    },
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "signingIdentity": "-"
+    }
+  }
+}

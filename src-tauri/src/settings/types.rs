@@ -16,7 +16,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            download_dir: "downloads".to_string(),
+            download_dir: dirs::download_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "downloads".to_string()),
             max_connections: 16,
             split_count: 16,
             min_split_size: "1M".to_string(),
